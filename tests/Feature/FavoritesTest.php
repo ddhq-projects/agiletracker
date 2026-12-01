@@ -50,7 +50,7 @@ test('a guest is sent to the login page from the favorites page', function () {
     $this->get('/favorites')->assertRedirect('/login');
 });
 
-test('the favorites page sits in collections after items boards and labels', function () {
+test('the collections group lists items boards labels favorites and groups in order', function () {
     Filament::setCurrentPanel(Filament::getPanel('main'));
 
     $collections = collect(Filament::getNavigation())
@@ -62,7 +62,7 @@ test('the favorites page sits in collections after items boards and labels', fun
         ->map(fn ($item): string => (string) $item->getLabel())
         ->all();
 
-    expect($labels)->toBe(['Items', 'Boards', 'Labels', 'Favorites']);
+    expect($labels)->toBe(['Items', 'Boards', 'Labels', 'Favorites', 'Groups']);
 });
 
 test('new favorites are appended to the personal order', function () {

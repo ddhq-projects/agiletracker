@@ -27,7 +27,10 @@ else.
   pages) serves user management at `/settings/users`. `UserPolicy` restricts
   create, update and delete to `users.manage`.
 - `App\Filament\Settings\Resources\GroupResource.php` serves typed groups at
-  `/settings/groups` (see [access-control.md](access-control.md)).
+  `/settings/groups` (see [access-control.md](access-control.md)) and holds the
+  whole implementation; `App\Filament\Resources\GroupResource.php` extends it
+  to put the same directory at `/groups` in the main panel's **Collections**,
+  where every role reads it and only `groups.manage` changes it.
 - `App\Filament\Settings\Resources\ActivityResource.php` serves the read-only
   audit journal at `/settings/activity-log` (see
   [access-control.md](access-control.md)).

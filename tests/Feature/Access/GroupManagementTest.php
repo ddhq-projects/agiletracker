@@ -6,6 +6,10 @@ use App\Actions\SyncGroupMembers;
 use App\Enums\GroupMemberRole;
 use App\Enums\GroupType;
 use App\Enums\RoleName;
+use App\Filament\Resources\GroupResource as MainGroupResource;
+use App\Filament\Resources\GroupResource\Pages\CreateGroup as MainCreateGroup;
+use App\Filament\Resources\GroupResource\Pages\EditGroup as MainEditGroup;
+use App\Filament\Resources\GroupResource\Pages\ListGroups as MainListGroups;
 use App\Filament\Settings\Resources\GroupResource;
 use App\Filament\Settings\Resources\GroupResource\Pages\CreateGroup;
 use App\Filament\Settings\Resources\GroupResource\Pages\EditGroup;
@@ -106,6 +110,80 @@ test('editing a group replaces its composition', function () {
         ->assertHasNoFormErrors();
 
     expect($group->fresh()->members()->pluck('users.id')->all())->toBe([$new->getKey()]);
+});
+
+// ─── Main panel directory ────────────────────────────────────────────────
+
+test('the group directory sits in the main navigation next to the collections', function () {
+    Filament::setCurrentPanel(Filament::getPanel('main'));
+
+    expect(MainGroupResource::getNavigationGroup())->toBe('Collections')
+        ->and(MainGroupResource::getNavigationSort())->toBe(5)
+        ->and(MainGroupResource::getSlug())->toBe('groups')
+        ->and(MainGroupResource::shouldRegisterNavigation())->toBeTrue();
+});
+
+test('every role reads the group directory in the main panel', function (RoleName $role) {
+    Filament::setCurrentPanel(Filament::getPanel('main'));
+    actingAsRole($role);
+
+    $group = Group::factory()->team()->create(['name' => 'Platform team']);
+
+    $this->get('/groups')
+        ->assertOk()
+        ->assertSee('Groups')
+        ->assertSee($group->name);
+})->with(RoleName::cases());
+
+test('a non-administrator reads the directory but cannot manage a group', function () {
+    Filament::setCurrentPanel(Filament::getPanel('main'));
+    actingAsRole(RoleName::Manager);
+
+    $group = Group::factory()->create();
+
+    Livewire::test(MainListGroups::class)
+        ->assertCanSeeTableRecords([$group])
+        ->assertTableActionHidden('edit', $group)
+        ->assertTableActionHidden('delete', $group)
+        ->assertActionHidden('create');
+
+    $this->get('/groups/create')->assertForbidden();
+    $this->get("/groups/{$group->getKey()}/edit")->assertForbidden();
+});
+
+test('an administrator creates a group from the main panel', function () {
+    Filament::setCurrentPanel(Filament::getPanel('main'));
+    actingAsRole(RoleName::Admin);
+
+    $member = User::factory()->create();
+
+    Livewire::test(MainCreateGroup::class)
+        ->fillForm([
+            'name' => 'Support',
+            'type' => GroupType::Department->value,
+            'member_ids' => [$member->getKey()],
+        ])
+        ->call('create')
+        ->assertHasNoFormErrors();
+
+    $group = Group::query()->where('name', 'Support')->firstOrFail();
+
+    expect($group->type)->toBe(GroupType::Department)
+        ->and($group->members()->pluck('users.id')->all())->toBe([$member->getKey()]);
+});
+
+test('an administrator edits a group from the main panel', function () {
+    Filament::setCurrentPanel(Filament::getPanel('main'));
+    actingAsRole(RoleName::Admin);
+
+    $group = Group::factory()->create(['name' => 'Old name']);
+
+    Livewire::test(MainEditGroup::class, ['record' => $group->getKey()])
+        ->fillForm(['name' => 'Renamed'])
+        ->call('save')
+        ->assertHasNoFormErrors();
+
+    expect($group->fresh()->name)->toBe('Renamed');
 });
 
 // ─── Integrity ───────────────────────────────────────────────────────────

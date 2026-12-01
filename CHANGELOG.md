@@ -8,7 +8,7 @@ If changes many - use categories (Added, Changed, Fixed, etc.)
 
 ### Added
 - Global roles and permissions: `RoleName` / `PermissionName` catalogues, idempotent `RolesAndPermissionsSeeder` (mandatory on upgrade), `Gate::before` for `admin`, and one base role per user assigned only through `AssignUserRole`
-- Typed groups (`project`, `team`, `department`, `other`) with a `member`/`manager` pivot and an optional hierarchy; admin-only `/settings/groups`
+- Typed groups (`project`, `team`, `department`, `other`) with a `member`/`manager` pivot and an optional hierarchy; `/settings/groups` for administrators and a `Groups` directory in the main panel's **Collections** (`/groups`) that every role reads through `groups.view`, while `groups.manage` (admin) keeps create, edit and delete
 - Row-level item access (Planfix-like): `items.visibility` (`public`/`restricted`), `items.project_group_id` and `item_group`; `App\Access\ItemAccess` is the single rule behind both the SQL perimeter and the policies
 - Access section on the item form (project, visibility, groups), restricted to whoever manages the item's access, with status/assignee-only editing for the assignee
 - `relaticle/activity-log` item timeline (history slide-over on the item page) and a read-only `/settings/activity-log` journal with date/event/log/causer/subject filters

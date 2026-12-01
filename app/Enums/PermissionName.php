@@ -30,6 +30,7 @@ enum PermissionName: string
     case CommentsModerate = 'comments.moderate';
     case UsersView = 'users.view';
     case UsersManage = 'users.manage';
+    case GroupsView = 'groups.view';
     case GroupsManage = 'groups.manage';
     case SettingsManage = 'settings.manage';
     case ActivityView = 'activity.view';
@@ -73,6 +74,7 @@ enum PermissionName: string
             self::CommentsView,
             self::CommentsCreate,
             self::UsersView,
+            self::GroupsView,
         ];
 
         $permissions = match ($role) {

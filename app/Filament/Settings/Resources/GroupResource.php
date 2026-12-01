@@ -100,9 +100,10 @@ class GroupResource extends Resource
                     ->options(GroupType::options()),
             ])
             ->actions([
-                EditAction::make(),
+                EditAction::make()
+                    ->visible(fn (Group $record): bool => static::canEdit($record)),
                 DeleteAction::make()
-                    ->visible(fn (Group $record): bool => ! $record->items()->exists()),
+                    ->visible(fn (Group $record): bool => static::canDelete($record) && ! $record->items()->exists()),
             ]);
     }
 

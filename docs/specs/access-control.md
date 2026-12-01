@@ -50,7 +50,9 @@ Matrix shipped (`✗` = denied):
 | Delete available items | ✓ | ✓ | ✗ |
 | Manage labels and board structure | ✓ | ✓ | ✗ |
 | Moderate other users' comments | ✓ | ✓ | ✗ |
-| Manage users, their roles and groups | ✓ | ✗ | ✗ |
+| Read the group directory | ✓ | ✓ | ✓ |
+| Manage groups and their composition | ✓ | ✗ | ✗ |
+| Manage users and their roles | ✓ | ✗ | ✗ |
 | Change General settings | ✓ | ✗ | ✗ |
 | Read the activity journal | ✓ | ✗ | ✗ |
 
@@ -64,10 +66,17 @@ Matrix shipped (`✗` = denied):
 - The hierarchy is optional and guarded in the model: a group cannot be its own
   parent or a descendant of itself. Deleting a group is refused while items
   still name it as their project; deleting a user only removes the membership.
-- `App\Filament\Settings\Resources\GroupResource` (`/settings/groups`) is the
-  only surface; only `groups.manage` (admin) reaches it. Composition is written
-  through `App\Actions\SyncGroupMembers`, which also records
+- `App\Filament\Settings\Resources\GroupResource` (`/settings/groups`) owns the
+  whole group surface: the form, the table and the pages. Composition is
+  written through `App\Actions\SyncGroupMembers`, which also records
   `group_members_updated` with the added/removed ids and their group roles.
+- `App\Filament\Resources\GroupResource` (`/groups`) is the directory in the
+  main panel, under **Collections** next to boards and labels. It extends the
+  settings resource and only relocates it, so there is one implementation of
+  group management. `groups.view` (every role) reveals the list; the create,
+  edit and delete actions and the two management pages stay behind
+  `groups.manage` (admin) through `App\Policies\GroupPolicy`, so a manager or
+  a user browses the available groups without a way to change them.
 
 ### Item access: the Planfix-like model
 
