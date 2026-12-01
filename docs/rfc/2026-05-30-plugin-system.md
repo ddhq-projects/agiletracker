@@ -1,437 +1,275 @@
-# RFC: Plugin System — WordPress/FreeScout-style Events & Plugins
+---
+title: "Система модулей: laravel-modules + слой Actions/Filters"
+type: rfc
+status: draft
+created: 2026-05-30
+updated: 2026-12-01
+---
 
-## TL;DR
+# Система модулей: laravel-modules + слой Actions/Filters
 
-Add a lightweight plugin system: plugins live in `plugins/` (sibling to `app/`), are activated via `config/plugins.php` + admin UI override, and extend the app through two complementary hook systems — `tormjens/eventy` (data/logic) and Filament Render Hooks (Blade/UI) — no marketplace, no strict module structure.
+## TL DR
 
-## Context
+AgileTracker расширяется модулями в `Modules/` на `nwidart/laravel-modules` ^13: генераторы, enable/disable, миграции, маршруты и переводы модуля работают из коробки, без самодельного загрузчика. Единственный новый механизм поверх существующего — именованные фильтры с приоритетами (`Hook::filter`); actions остаются событиями Laravel, поэтому второй шины в приложении не появляется. Ядро объявляет каталог точек расширения, Filament остаётся единственным UI-ядром и получает мост, который регистрирует компоненты модулей в существующих панелях, а администратор включает и выключает модули из settings-панели. Документ заменяет прежнюю версию RFC (собственные `plugins/` + `tormjens/eventy`) и задаёт объём Phase 2.
 
-### What?
+## Контекст
 
-A plugin system that allows third-party code to hook into AgileTracker without modifying core files. Each plugin is a folder in `plugins/` with a `plugin.json` descriptor and free-form `src/` code. The system consists of three parts:
+Сейчас расширять AgileTracker можно только правкой ядра: любой форк расходится с upstream при обновлении. В Phase 2 роадмапа записан `plugin-system`, и первая версия этого RFC предлагала собственный загрузчик `plugins/` с `plugin.json` и `tormjens/eventy`. Осложнение: такой загрузчик заново решает то, что уже решает зрелый пакет (обнаружение, статусы, генераторы, миграции, маршруты, переводы, конфиг), а Eventy встаёт третьей шиной рядом с Laravel Events и Filament Render Hooks — двумя системами, которые в приложении уже есть и которыми модули должны пользоваться.
 
-1. **Hook engines** — two complementary systems:
-   - `tormjens/eventy` — WordPress-style actions/filters for data and logic hooks.
-   - Filament Render Hooks (`FilamentView::registerRenderHook()`) — native Blade injection at 70+ layout points (sidebar, topbar, page header, table toolbar, etc.).
-2. **Plugin loader** — discovers, validates, and bootstraps active plugins.
-3. **Admin UI** (Filament page) — list plugins, toggle activation, view metadata.
+Отсюда вопрос: как дать WordPress-подобный DX (хуки, включение/выключение, генераторы), не строя параллельную инфраструктуру? Ответ — взять `nwidart/laravel-modules` ^13 как рантайм модулей, добавить только один действительно отсутствующий механизм — фильтры с приоритетами, — а actions оставить событиями Laravel, доменные факты — Eloquent-событиями, UI — Filament Render Hooks.
 
-### Why?
+## Назначение и цели
 
-AgileTracker's core must remain small. Custom features (e.g., time tracking, custom dashboards, integrations with external services) should live in plugins rather than bloating the main codebase. A hook-based architecture means plugins can:
-- Modify queries, add UI sections, inject Blade content, alter data — without touching core.
-- Register their own routes, migrations, views, and commands when needed.
-- Be distributed as standalone ZIP archives for local installation.
+- **Ядро остаётся маленьким.** Фичи уровня «нужно 1% пользователей» (time tracking, интеграции, кастомные дашборды) живут модулями и не попадают в `app/`.
+- **Модуль — обычный Laravel-пакет.** Свой провайдер, маршруты, миграции, вьюхи, переводы, конфиг. Разработчик не учит новый фреймворк и может вынести модуль в отдельный Composer-пакет.
+- **Включение/выключение без правки кода.** Администратор — из settings-панели, разработчик — `php artisan module:enable|disable`. Отключённый модуль не регистрирует провайдеры и ничего не стоит на запросе.
+- **Точки расширения — публичный контракт.** У каждого хука есть имя, тип, аргументы, владелец и тест. Имена стабильны, переименование — breaking change.
+- **Никакого дублирования.** Факты → Laravel events, преобразования → filters, UI → Filament hooks и native API.
+- **Совместимость.** Laravel 13 ↔ laravel-modules 13, PHP 8.4+, Filament 5. Отсутствие модулей не меняет поведение приложения.
+- **Почему сейчас.** Phase 2 роадмапа; первый кандидат — time tracking (раздел Plugins в `ROADMAP.md`), второй — кастомные поля и дашборды.
 
-### How?
+## Составляющие и особенности
 
-1. Install `tormjens/eventy` via Composer.
-2. Create `app/Plugins/PluginManager.php` — singleton that scans `plugins/*/plugin.json`, resolves active state from config + DB, and registers ServiceProviders.
-3. Create `app/Plugins/PluginPage.php` — Filament page listing plugins with activation toggles.
-4. Add `config/plugins.php` — default active plugins list.
-5. Create a migration for the `plugins` table (stores activation overrides from admin UI).
-6. Create `plugins/_example/` as a reference/starter plugin.
+Декомпозиция — по слоям стека расширения, снизу вверх: рантайм модулей → перехват данных → точки расширения в ядре → UI-поверхность и администрирование. Слои не пересекаются: статус модуля хранит и меняет только рантайм, фильтр исполняет только движок, вызовы делает только ядро, показывает и переключает только Filament.
 
-## Components & Specifics
+### 1. Рантайм модулей
 
-### Affected components
+`nwidart/laravel-modules` ^13 — единственная ветка пакета под Laravel 13. Пакет приносит с собой `wikimedia/composer-merge-plugin`, поэтому в `composer.json` добавляется `config.allow-plugins["wikimedia/composer-merge-plugin"] = true` и `extra.merge-plugin.include = ["Modules/*/composer.json"]`.
 
-| Component | Change |
-|---|---|
-| `composer.json` | Add `tormjens/eventy` |
-| `config/plugins.php` | **New** — default config: `'active' => []` |
-| `app/Plugins/PluginManager.php` | **New** — discovery, validation, bootstrapping |
-| `app/Plugins/Plugin.php` | **New** — value object: name, alias, version, providers, etc. |
-| `app/Filament/Pages/PluginPage.php` | **New** — admin UI for plugin management |
-| `database/migrations/` | **New migration** — `create_plugins_table` |
-| `bootstrap/providers.php` | Register `PluginManager` in container |
-| `plugins/` | **New** — root directory for all plugins |
-| `plugins/_example/` | **New** — reference/starter plugin |
-| `plugins/hello-world/` | **New** — working example with both hook systems |
+Ключевые решения:
 
-### Plugin metadata (`plugin.json`)
+- **`Modules/` — папка приложения, коммитится.** Модуль остаётся кодом проекта, а не `vendor/`; в `.gitignore` только `Modules/*/node_modules` и `Modules/*/vendor`.
+- **Автозагрузка — официальная, через merge-plugin.** Каждый модуль объявляет свой PSR-4 (`Modules\Demo\` → `app/`) плюс фабрики, сидеры и тесты. Один общий `composer.json` не редактируется при появлении модуля; `module:make` сам вызывает `composer dump-autoload`.
+- **Статус — файл `modules_statuses.json` (активатор `file`), коммитится.** Нет таблицы, нет запроса в БД на boot, нет кеша, который нужно сбрасывать. Значения пишет только пакет — через `module:enable|disable` и `Module::enable()/disable()`; приложение файл не редактирует.
+- **`config/modules.php`** (публикуется `php artisan vendor:publish --provider="Nwidart\Modules\LaravelModulesServiceProvider"`) настраивает: `'skip_broken_modules' => true` (по умолчанию в пакете `false`), путь статусов из `env('MODULES_STATUSES_FILE', base_path('modules_statuses.json'))`, `stubs.path => base_path('stubs/modules')`.
+- **Свои стабы.** Стаб провайдера в `stubs/modules/` уже содержит пример фильтра и render hook, поэтому `module:make Demo` даёт не пустой класс, а рабочий модуль с обоими механизмами.
+- **`Modules/Example`** — эталонный модуль (баннер через render hook, фильтр в списке, одна страница). В поставке **выключен**: записи в `modules_statuses.json` нет, а отсутствие записи означает disabled. Тесты включают его через отдельный файл статусов (см. критерии).
+- **Соглашения модуля.** Провайдер `Modules\Demo\Providers\DemoServiceProvider extends ModuleServiceProvider`; вьюхи — `resources/views` (namespace `demo::`), маршруты — `routes/web.php`, миграции — `database/migrations` и `php artisan module:migrate Demo`.
 
-```json
-{
-    "name": "My Plugin",
-    "alias": "my-plugin",
-    "version": "1.0.0",
-    "description": "Adds time tracking to items",
-    "providers": [
-        "Plugins\\MyPlugin\\MyPluginServiceProvider"
-    ],
-    "requires": {
-        "php": ">=8.3"
-    }
-}
-```
+Ограничения, которые принимаем осознанно: Composer-зависимости всех модулей ставятся в общий `vendor/` (один `composer.lock`); `module:disable` не откатывает миграции и не удаляет данные; при закешированных маршрутах смена статуса применяется только после `php artisan optimize`; битый `module.json` при `skip_broken_modules` не валит приложение (модуль пропускается с записью в лог), а битый `modules_statuses.json` валит — файл лежит в git и диагностируется `module:list`.
 
-- `name` — display name, can contain spaces, changeable.
-- `alias` — unique slug, lowercase, kebab-case. Never changes. Used as ID everywhere.
-- `providers` — array of FQCNs to register via Laravel's service container.
-- `requires` — minimum PHP version (reserved for future dependency checks).
+### 2. Слой Actions и Filters
 
-### Directory structure
-
-```
-plugins/
-├── _example/              # reference plugin (always available, not activatable)
-│   ├── plugin.json
-│   └── src/
-│       └── ExampleServiceProvider.php
-├── hello-world/            # working example using both hook systems
-│   ├── plugin.json
-│   └── src/
-│       ├── HelloWorldServiceProvider.php
-│       └── resources/
-│           └── views/
-│               └── hello-message.blade.php
-```
-
-### `hello-world` — working example plugin
-
-Bundled example that demonstrates both hook systems with a real, functional plugin:
-
-**`plugin.json`:**
-```json
-{
-    "name": "Hello World",
-    "alias": "hello-world",
-    "version": "1.0.0",
-    "description": "Demonstrates hook systems: adds a greeting to the user menu and a banner to the dashboard",
-    "providers": [
-        "Plugins\\HelloWorld\\HelloWorldServiceProvider"
-    ]
-}
-```
-
-**`HelloWorldServiceProvider.php`:**
-```php
-<?php
-
-declare(strict_types=1);
-
-namespace Plugins\HelloWorld;
-
-use Filament\Support\Facades\FilamentView;
-use Filament\View\PanelsRenderHook;
-use Illuminate\Support\ServiceProvider;
-
-class HelloWorldServiceProvider extends ServiceProvider
-{
-    public function boot(): void
-    {
-        // 1. Filament Render Hook — injects a banner above dashboard content
-        FilamentView::registerRenderHook(
-            PanelsRenderHook::CONTENT_BEFORE,
-            fn (): string => view('plugins::hello-world.hello-message')->render(),
-            scopes: \App\Filament\Pages\Dashboard::class,
-        );
-
-        // 2. Eventy Filter — modifies navigation items
-        \Eventy::addFilter('navigation.items', function (array $items) {
-            // Plugin could add/remove/reorder items
-            return $items;
-        }, 20, 1);
-    }
-}
-```
-
-**`resources/views/hello-message.blade.php`:**
-```blade
-<div class="px-4 py-3 mb-4 bg-primary-50 border border-primary-200 rounded-lg">
-    <p class="text-sm text-primary-700 font-medium">
-        Hello from <strong>Hello World</strong> plugin!
-        This banner is injected via Filament Render Hook.
-    </p>
-</div>
-```
-
-**What it demonstrates:**
-- Filament Render Hook: injects Blade into dashboard via `CONTENT_BEFORE`, scoped to `Dashboard::class`
-- Eventy Filter: subscribes to `navigation.items` (ready for extension)
-- Auto-loaded view namespace: `plugins::hello-world` → `resources/views/`
-- Minimal structure: one provider, one view, one `plugin.json`
-
-### PluginManager — lifecycle
-
-1. **Discovery** (`discover()`): scans `plugins/*/plugin.json`, validates JSON, builds `Plugin` objects. Runs early in boot, cached.
-2. **Activation resolution**: merges `config('plugins.active')` with overrides from `plugins` DB table (admin UI wins).
-3. **Registration** (`register()`): for each active plugin, registers its `providers` via `app()->register()`.
-4. **Hook registration**: each provider's `boot()` method calls `Eventy::addAction()` / `Eventy::addFilter()`.
-
-### Hook system (`tormjens/eventy`)
-
-Eventy provides WordPress-style actions and filters for data/logic extension points:
+Единственная новая сущность приложения — реестр **фильтров**. Всё остальное остаётся там, где уже есть.
 
 ```php
-// Core declares a hook point:
-$items = Eventy::filter('items.table.query', $items, $filters);
+Hook::addFilter(string $name, callable $listener, int $priority = 10, int $acceptedArgs = 1): void;
+Hook::filter(string $name, mixed $value, mixed ...$args): mixed;
+Hook::hasFilter(string $name): bool;
+Hook::removeFilter(string $name, callable $listener): void;
 
-// Plugin subscribes:
-Eventy::addFilter('items.table.query', function ($query, $filters) {
-    return $query->where('priority', 'critical');
-}, 20, 2);
-
-// Core declares an action in Blade:
-@action('item.show.sidebar', $item)
-
-// Plugin outputs content:
-Eventy::addAction('item.show.sidebar', function ($item) {
-    echo view('plugins::my-plugin.sidebar', compact('item'));
-}, 20, 1);
+Hook::action(string $name, mixed ...$args): void;        // = Event::dispatch($name, $args)
+Hook::addAction(string $name, callable $listener): void; // = Event::listen($name, $listener)
 ```
 
-### Hook system (Filament Render Hooks)
+Семантика фильтра:
 
-Filament natively provides **70+ render hooks** for Blade injection at specific layout positions. Plugins register them via `FilamentView::registerRenderHook()`:
+- меньший `priority` выполняется раньше; при равном приоритете — порядок регистрации;
+- слушатель получает значение первым аргументом и до `acceptedArgs - 1` дополнительных, обязан вернуть значение;
+- `null` не затирает значение (защита от забытого `return`);
+- без слушателей `filter()` возвращает вход как есть — нулевая цена на горячем пути;
+- исключение слушателя в `local`/`testing` пробрасывается, в production логируется, и цепочка продолжается с последним корректным значением;
+- менеджер stateless: слушатели регистрируются в `boot()` провайдеров, состояния запроса нет — безопасно для Octane.
 
-```php
-use Filament\Support\Facades\FilamentView;
-use Filament\View\PanelsRenderHook;
+**Actions — это сахар над событиями Laravel, а не вторая шина.** `Hook::action()` вызывает `Event::dispatch()`, `Hook::addAction()` — `Event::listen()`. Поэтому `Event::fake()`, queued listeners, wildcard-имена и broadcast работают без адаптеров, а у модуля одно правило: «действие — это событие». Приоритеты у actions осознанно не поддерживаются: если важен порядок — это фильтр.
 
-// Inject content after the page header
-FilamentView::registerRenderHook(
-    PanelsRenderHook::PAGE_HEADER_WIDGETS_AFTER,
-    fn (): View => view('plugins::my-plugin.header-widget'),
-);
+Матрица выбора механизма:
 
-// Scoped to a specific resource page
-FilamentView::registerRenderHook(
-    PanelsRenderHook::RESOURCE_PAGES_LIST_RECORDS_TABLE_AFTER,
-    fn (): View => view('plugins::my-plugin.table-footer'),
-    scopes: \App\Filament\Resources\ItemResource\Pages\ListItems::class,
-);
-```
-
-**Key render hooks relevant to AgileTracker:**
-
-| Enum constant | Injection point | Scopable |
+| Задача | Механизм | Почему |
 |---|---|---|
-| `CONTENT_BEFORE` / `CONTENT_AFTER` | Before/after page content | ✅ Page class |
-| `PAGE_HEADER_WIDGETS_BEFORE` / `AFTER` | Around page header widgets | ✅ Page/Resource |
-| `PAGE_START` / `PAGE_END` | Start/end of page container | ✅ Page/Resource |
-| `RESOURCE_PAGES_LIST_RECORDS_TABLE_BEFORE` / `AFTER` | Around resource table | ✅ Page/Resource |
-| `RESOURCE_TABS_START` / `RESOURCE_TABS_END` | Around resource tabs | ✅ Resource class |
-| `SIDEBAR_NAV_START` / `SIDEBAR_NAV_END` | Inside sidebar `<nav>` | — |
-| `SIDEBAR_FOOTER` | Pinned to sidebar bottom | — |
-| `TOPBAR_START` / `TOPBAR_END` | Inside topbar | — |
-| `USER_MENU_AFTER` / `BEFORE` | Around user menu | — |
-| `BODY_START` / `BODY_END` | Body open/close | — |
-| `HEAD_START` / `HEAD_END` | Head open/close | — |
-| `SCRIPTS_BEFORE` / `SCRIPTS_AFTER` | Around scripts block | — |
-| `STYLES_BEFORE` / `STYLES_AFTER` | Around styles block | — |
-| `AUTH_LOGIN_FORM_AFTER` / `BEFORE` | Around login form | — |
+| Изменить запрос, коллекцию, схему, конфиг | filter | нужен возврат значения и порядок |
+| Побочный эффект в названной точке кода | action = Laravel event | события уже есть, `Event::fake`, очереди, wildcard |
+| Факт домена: создан/изменён/удалён | Eloquent event | уже существует; дублировать нельзя |
+| Вставить HTML в макет | Filament Render Hook | 70+ нативных точек, `scopes` |
+| Смена статуса модуля | события `modules.*.enabled` / `modules.*.disabled` | даёт пакет |
 
-Full list: `Filament\View\PanelsRenderHook`, `Filament\Tables\View\TablesRenderHook`, `Filament\Actions\View\ActionsRenderHook`, `Filament\Widgets\View\WidgetsRenderHook`.
+Правило против разрастания: хук добавляется только там, где у Filament или Laravel нет нативного расширения. Навигация, панельные действия, табличные actions, middleware — это native API Filament, а не фильтры.
 
-**Scoping** allows render hooks to target specific pages or resources. Plugin providers register these in `boot()`, using `FilamentView::registerRenderHook()`.
+Имена — `{домен}.{объект}.{точка}` в нижнем регистре: `items.table.query`, `dashboard.widgets`. Собственные точки модуля обязаны начинаться с имени модуля: `time-tracking.entry.saved`. Каталог ядра — константы в `App\Hooks\HookPoints` с phpdoc (тип, аргументы, контракт, место вызова).
 
-### Dual hook strategy
+Blade-директивы регистрируются в `HookServiceProvider::boot()`: `@action('item.show.sidebar', $item)` и `@filter('items.title.suffix', $item->title, $item)`.
 
-| Use case | System |
-|---|---|
-| Inject Blade HTML at layout points | Filament Render Hooks |
-| Modify queries, data, arrays, configs | Eventy filters |
-| Execute side effects at code points | Eventy actions |
-| Add scripts/styles | Filament Render Hooks (`SCRIPTS_AFTER`, `STYLES_AFTER`) |
+DX: `php artisan hooks:list` печатает каталог с числом слушателей и приоритетами; архитектурный тест проверяет, что каждая константа `HookPoints` реально вызывается в `app/` хотя бы раз.
 
-**Naming convention**: `{component}.{event}` — e.g., `items.table.query`, `item.show.sidebar`, `dashboard.widgets`. Plugin-specific hooks use `{plugin-alias}.{event}`.
+### 3. Каталог точек расширения ядра
 
-**Initial Eventy core hook points** (MVP set):
+В MVP ядро объявляет восемь фильтров. Все они — преобразование значения, поэтому фильтры, а не actions.
 
-| Hook | Type | Location | Args |
+| Хук | Место вызова | Аргументы | Контракт |
 |---|---|---|---|
-| `items.table.query` | Filter | ItemResource table query | `$query, $filters` |
-| `items.table.columns` | Filter | ItemResource table columns | `$columns` |
-| `items.form.fields` | Filter | ItemResource form schema | `$fields` |
-| `item.show.content` | Action | Item view page, below main content | `$item` |
-| `dashboard.widgets` | Filter | Dashboard widget array | `$widgets` |
-| `navigation.items` | Filter | Sidebar navigation items | `$items` |
+| `items.table.query` | `ItemResource::getEloquentQuery()` | `Builder $query, ?User $user` | может сужать выборку; расширить видимость не может — см. инвариант ниже |
+| `items.table.columns` | `ItemResource::table()` | `array $columns` | добавить/убрать/переставить колонки |
+| `items.table.filters` | `ItemResource::table()` | `array $filters` | добавить фильтры таблицы |
+| `items.form.schema` | `ItemResource::form()` | `array $components` | добавить поля; сохранение — на модуле (мутатор/`meta`) |
+| `items.infolist.schema` | `ItemResource::infolist()` | `array $components` | добавить секции карточки |
+| `items.global_search.attributes` | `ItemResource::getGloballySearchableAttributes()` | `array $attributes` | расширить поиск |
+| `dashboard.widgets` | `Dashboard::getWidgets()` | `array $widgets` | добавить виджеты |
+| `permissions.catalog` | `RolesAndPermissionsSeeder::run()` | `list<string> $permissions` | модуль добавляет свои permission-имена |
 
-### Activation model
-
-Two-tier priority system:
-
-1. `config/plugins.php` — default activation list (`'active' => ['my-plugin']`). Source of truth in version control.
-2. `plugins` DB table — overrides from admin UI. Admin can activate/deactivate any discovered plugin. DB state overrides config.
-
-```
-Is plugin active?
-  → Check plugins table for alias.
-  → If entry exists: use its `active` flag.
-  → If no entry: fall back to config('plugins.active').
-```
-
-**Uninstalled plugin safety**: if a plugin folder is deleted but the DB still references it — PluginManager skips it and logs a warning. No crash.
-
-### Admin UI (Filament page)
-
-`app/Filament/Pages/PluginPage.php`:
-- Appears under **Settings** navigation group, sort 100 (after ManageSettings).
-- Accessible only to `admin` role.
-- Lists all discovered plugins with: name, alias, version, description, active toggle.
-- Rows from plugin folders (not from DB). Rows from `plugins/` directory scan.
-- Permanently show `_example` plugin as read-only (greyed out, not toggleable).
-- Toggle triggers DB write, which overrides config.
-
-### Plugin installation (manual)
-
-1. Drop plugin folder into `plugins/`.
-2. Refresh page — PluginManager picks it up on next request (discovery is cached, cache key: `plugins.manifest`).
-3. Activate via admin UI.
-4. Or add alias to `config('plugins.active')` for default-on activation.
-
-### Security
-
-- Plugins have full access to the Laravel app (same process, same user). No sandboxing.
-- Admin-only activation: only users with `admin` role can toggle plugins.
-- Minimal `plugin.json` schema validation — no code execution from JSON.
-- Plugins are trusted code. Distribution is manual (ZIP), not a marketplace.
-
-### Constraints
-
-- No automatic updates or marketplace.
-- No plugin dependency resolution beyond `requires.php`.
-- No per-plugin permissions — plugins inherit the app's permission system.
-- No plugin uninstall hooks (MVP).
-- Plugin discovery is cached (file-based cache, invalidated on `php artisan cache:clear` or `plugins:discover`).
-
-### Out of scope
-
-- Plugin marketplace / automatic installation / version checking.
-- Plugin sandboxing or isolation.
-- Plugin-specific migrations auto-run (manual `php artisan migrate` covers it).
-- Plugin asset publishing (use `php artisan vendor:publish` if needed).
-- Plugin-to-plugin dependencies.
-- Composer dependencies per plugin (single composer.json for the whole app).
-
-### Dependencies
-
-- `tormjens/eventy` ^0.9 — WordPress-style actions and filters for data/logic hooks.
-- Existing Filament 5 — admin UI + native Render Hooks (`Filament\Support\Facades\FilamentView`).
-- Existing `spatie/laravel-permission` — role-based access control for admin page.
-
-### Why two hook systems?
-
-Filament Render Hooks and Eventy solve different problems:
-
-- **Filament Render Hooks** are Blade-level — they inject HTML into the layout (sidebar, topbar, page header, table). Perfect for: adding a widget, extra column, banner, or script. 70+ injection points, scoped to specific pages/resources. Zero extra dependency — built into Filament.
-- **Eventy** is code-level — it hooks into PHP logic (queries, collections, data). Perfect for: modifying an Eloquent query, changing config arrays, running side effects. No HTML — pure data/logic.
-
-Plugin providers use both: Render Hooks for UI injection, Eventy for backend hooks. They complement each other, not compete.
-
-## Acceptance Criteria
-
-- [ ] `composer require tormjens/eventy` installs without conflicts.
-- [ ] `config/plugins.php` exists with `'active' => []` default.
-- [ ] Migration `create_plugins_table` runs successfully (columns: id, alias, active, timestamps).
-- [ ] `PluginManager` scans `plugins/*/plugin.json` and returns discovered plugins.
-- [ ] Plugin discovery is cached; cache key is `plugins.manifest`.
-- [ ] `plugins:discover` artisan command flushes and rebuilds the plugin manifest.
-- [ ] Active plugin ServiceProviders are registered in Laravel container on boot.
-- [ ] `plugins/_example` reference plugin exists and demonstrates hook usage.
-- [ ] `plugins/hello-world` example plugin exists and is activatable — injects a banner into dashboard via Filament Render Hook, subscribes to `navigation.items` via Eventy.
-- [ ] `PluginPage` Filament page lists all discovered plugins with toggles under Settings group.
-- [ ] Only `admin` role can access PluginPage (404 for manager/user).
-- [ ] Toggling a plugin in admin UI persists to `plugins` table and takes effect on next request.
-- [ ] DB activation overrides `config('plugins.active')` (admin UI wins).
-- [ ] Deleted plugin folders don't crash the app — skipped with a log warning.
-- [ ] `Eventy` hooks work: plugins can subscribe to core filter/action points.
-- [ ] Filament Render Hooks work: plugins can inject Blade content via `FilamentView::registerRenderHook()`.
-- [ ] At least 6 Eventy core hook points exist and are documented.
-- [ ] The dual hook strategy is documented: Eventy for data/logic, Filament Render Hooks for UI injection.
-- [ ] `./vendor/bin/pint` passes.
-- [ ] `php artisan test` passes (including new Plugin system tests).
-
-## Addenda
-
-### `PluginPage` Filament page — sketch
+**Инвариант доступа.** Фильтр `items.table.query` применяется **до** `ItemAccess::scopeVisibleTo()`, а ограничение видимости — после. Даже вредоносный или ошибочный фильтр не сможет показать restricted-item: строка доступа всегда последняя.
 
 ```php
-// app/Filament/Pages/PluginPage.php
-
-class PluginPage extends Page
+public static function getEloquentQuery(): Builder
 {
-    protected static string $view = 'filament.pages.plugins';
-    protected static UnitEnum|string|null $navigationGroup = 'Settings';
-    protected static ?int $navigationSort = 100;
+    $user = auth()->user();
+    $query = Hook::filter(HookPoints::ITEMS_TABLE_QUERY, parent::getEloquentQuery(), $user);
 
-    public static function canAccess(): bool
-    {
-        return auth()->user()?->hasRole('admin') ?? false;
+    return $user instanceof User
+        ? app(ItemAccess::class)->scopeVisibleTo($query, $user)
+        : $query->whereRaw('1 = 0');
+}
+```
+
+**Новых action-точек MVP не добавляет.** Факты уже приходят Eloquent-событиями (`Item::created`, `Item::updated`, `Item::deleted`), статусы модулей — событиями `modules.{lowername}.enabled` / `modules.{lowername}.disabled` от пакета. `Hook::action()` доступен модулям для их собственных точек (`time-tracking.entry.saved`) и для Blade-слотов, у которых нет render hook.
+
+**Карта UI-слотов** (используются нативно, без обёрток): `PAGE_AFTER` — блок под контентом страницы; `PAGE_HEADER_WIDGETS_BEFORE|AFTER`; `RESOURCE_PAGES_LIST_RECORDS_TABLE_AFTER` — под таблицей списка; `SIDEBAR_FOOTER`; `USER_MENU_BEFORE`; `TOPBAR_END`; `SCRIPTS_AFTER` / `STYLES_AFTER`; `HEAD_END` / `BODY_END`. Всё, что привязано к конкретной странице, регистрируется со `scopes: [PageClass::class]`.
+
+### 4. Мост Filament и управление модулями
+
+**Filament — единственное UI-ядро.** Модуль не приносит свой фронтенд-стек: его страницы — обычные `Resource`, `Page`, `Widget` с общей темой и панелью. Отдельного рендеринга, шаблонов макета или ассет-пайплайна у модулей нет.
+
+**Регистрация компонентов.** Трейт `App\Filament\Concerns\RegistersModuleComponents` вызывается в `panel()` обоих провайдеров и обходит `Module::allEnabled()`:
+
+```php
+foreach (Module::allEnabled() as $module) {
+    $base = $module->getAppPath().'/Filament';
+    $ns = 'Modules\\'.$module->getName().'\\Filament';
+
+    if (is_dir("{$base}/Resources")) {
+        $panel->discoverResources(in: "{$base}/Resources", for: "{$ns}\\Resources");
+    }
+    if (is_dir("{$base}/Pages")) {
+        $panel->discoverPages(in: "{$base}/Pages", for: "{$ns}\\Pages");
+    }
+    if (is_dir("{$base}/Widgets")) {
+        $panel->discoverWidgets(in: "{$base}/Widgets", for: "{$ns}\\Widgets");
     }
 }
 ```
 
-The page view iterates `app(PluginManager::class)->all()` and renders a toggleable table. Each row shows: name, alias, version, description, active state.
+Main-панель сканирует `Filament/{Resources,Pages,Widgets}`, settings-панель — `Filament/Settings/{Resources,Pages}`. Отсутствующая папка пропускается, поэтому модулю не нужен UI, чтобы существовать. Ошибка одного модуля не должна ломать панель: обход оборачивается в try/catch с записью в лог и бейджем «сломан» в админке.
 
-### Database schema
-
-```sql
-CREATE TABLE plugins (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    alias VARCHAR(255) NOT NULL UNIQUE,
-    active TINYINT(1) NOT NULL DEFAULT 0,
-    created_at TIMESTAMP NULL,
-    updated_at TIMESTAMP NULL
-);
-```
-
-### `PluginManager` API
-
-```php
-PluginManager::all(): Collection            // all discovered plugins (active + inactive)
-PluginManager::active(): Collection         // only active plugins
-PluginManager::isActive(string $alias): bool
-PluginManager::activate(string $alias): void
-PluginManager::deactivate(string $alias): void
-PluginManager::discover(): void             // force re-scan
-```
-
-### Convention: auto-loaded optional files
-
-If a plugin has these files, PluginManager loads them automatically:
-
-| File | Behavior |
-|---|---|
-| `src/routes.php` | Loaded via `Route::group()` with no prefix |
-| `resources/views/` | Registered as `plugins::{alias}` view namespace |
-| `database/migrations/` | Standard Laravel — picked up by `php artisan migrate` |
-
-### Navigation structure (updated)
-
-| Page/Resource | Group | Sort |
-|---|---|---|
-| ItemResource | Work | 1 |
-| KanbanBoard | Work | (default) |
-| UserResource | Settings | 9 |
-| LabelResource | Settings | 10 |
-| ManageSettings | Settings | 99 |
-| **PluginPage** | **Settings** | **100** |
-
-### Reference: `plugins/_example/plugin.json`
+**Панельные плагины.** Если модулю нужно менять саму панель (цвета, middleware, navigation groups), он объявляет плагин в `module.json`:
 
 ```json
-{
-    "name": "Example Plugin",
-    "alias": "_example",
-    "version": "1.0.0",
-    "description": "Reference plugin demonstrating hook usage. Not activatable.",
-    "providers": [
-        "Plugins\\_Example\\ExampleServiceProvider"
-    ]
-}
+{ "filament": { "plugins": ["Modules\\Demo\\Filament\\DemoPlugin"] } }
 ```
 
-### Installation sequence
+Трейт читает `$module->get('filament')['plugins'] ?? []` (ключ с точкой пакет не разбивает) и добавляет их в `$panel->plugins([...])`.
 
-```bash
-composer require tormjens/eventy
-php artisan make:migration create_plugins_table
-# ... write migration, then:
-php artisan migrate
-mkdir -p plugins/_example/src
-# ... create plugin.json + ExampleServiceProvider
-php artisan plugins:discover
-```
+**Навигация.** Main-панель получает группу `Modules`; автообнаруженные страницы сами задают `$navigationGroup`, `$navigationSort` и `$navigationIcon` — модуль может войти в существующую группу (`Collections`) или в `Modules`.
+
+**Страница управления** — `App\Filament\Settings\Pages\ModulesPage` (`/settings/modules`, группа Settings, sort 101, иконка `heroicon-o-puzzle-piece`):
+
+- таблица обнаруженных модулей: имя, версия (`$module->get('version')`), описание (`getDescription()`), статус, приоритет, путь;
+- действия `Enable` / `Disable` с подтверждением, `README` в модальном окне;
+- переключение вызывает `Module::find($name)->enable()/disable()`, затем `Artisan::call('filament:clear-cached-components')`; ошибку записи файла (read-only FS) показывает нотификацией, а не 500;
+- если `app()->routesAreCached()` — предупреждение «выполните `php artisan optimize`»;
+- сломанные модули (`skip_broken_modules`) показываются бейджем с причиной, переключатель для них выключен;
+- статус применяется на следующем запросе: провайдеры грузятся при boot, страница этого не имитирует и честно пишет об этом.
+
+**Доступ.** Новый `PermissionName::ModulesManage = 'modules.manage'`. В матрицу `forRole()` он не входит — включать модули может только `admin` (через `Gate::before`). `ModulesPage::canAccess()` спрашивает `modules.manage`: панель settings и так admin-only, но два слоя сохраняются, как описано в `docs/specs/settings-panel.md`.
+
+**Тестируемость статусов.** `MODULES_STATUSES_FILE` в `phpunit.xml` указывает на `storage/framework/testing/modules_statuses.json`; `Tests\TestCase::createApplication()` перед созданием приложения копирует туда фикстуру с `{"Example": true}`. Тесты не трогают файл в корне репозитория.
+
+## Критерии приемки
+
+### 1. Рантайм модулей
+
+- [ ] `composer require nwidart/laravel-modules:^13` проходит; `wikimedia/composer-merge-plugin` в `allow-plugins`; `composer validate` зелёный.
+- [ ] `extra.merge-plugin.include` содержит `Modules/*/composer.json`; класс из `Modules/Example` автозагружается без правки корневого `composer.json`.
+- [ ] `config/modules.php` содержит `skip_broken_modules => true` и путь статусов из `MODULES_STATUSES_FILE` с дефолтом `base_path('modules_statuses.json')`.
+- [ ] `modules_statuses.json` закоммичен; `Modules/Example` в нём отсутствует (disabled по умолчанию), `module:list` показывает его как Disabled.
+- [ ] `php artisan module:make Demo` создаёт модуль, чей провайдер наследует `ModuleServiceProvider`, а стаб содержит пример фильтра и render hook.
+- [ ] `module:enable Example` + новый boot регистрирует провайдер (страница/маршрут модуля доступны), `module:disable Example` + новый boot — 404 и отсутствие страницы (проверяется `refreshApplication()` в тесте на временном файле статусов).
+- [ ] Модуль с битым `module.json` пропускается с записью в лог, приложение отвечает 200, `module:list` помечает его как Broken.
+- [ ] Миграция модуля применяется `module:migrate Demo` и откатывается `module:migrate-rollback Demo`.
+
+### 2. Слой Actions и Filters
+
+- [ ] Фильтры выполняются по возрастанию приоритета; при равном приоритете — в порядке регистрации (unit-тест).
+- [ ] `acceptedArgs` передаёт ровно объявленное число аргументов; `null`-возврат не затирает значение.
+- [ ] `Hook::action()` наблюдается через `Event::fake()` и через `Event::listen()`; `Hook::addAction()` регистрирует слушателя.
+- [ ] Директивы `@action` и `@filter` компилируются и рендерят ожидаемое (Blade-тест).
+- [ ] `hooks:list` печатает все константы `HookPoints` с числом слушателей; архитектурный тест подтверждает, что каждая константа вызывается в `app/`.
+- [ ] Исключение слушателя в `testing` пробрасывается, в production-конфигурации логируется и цепочка продолжается.
+- [ ] Фильтр без слушателей возвращает вход без изменений (unit-тест).
+
+### 3. Точки расширения ядра
+
+- [ ] Каждый из восьми фильтров имеет feature-тест: колонка из `items.table.columns` видна в `ListItems`, поле из `items.form.schema` — в `CreateItem`, секция из `items.infolist.schema` — в `ViewItem`, виджет из `dashboard.widgets` — на дашборде, permission из `permissions.catalog` создаётся сидером.
+- [ ] Фильтр `items.table.query`, пытающийся снять ограничение, не показывает restricted-item другому пользователю (тест на инвариант доступа).
+- [ ] Расширенный через `items.global_search.attributes` атрибут находится глобальным поиском.
+- [ ] Каталог хуков задокументирован: имя, тип, аргументы, контракт, место вызова (в `docs/specs/`).
+
+### 4. Мост Filament и управление модулями
+
+- [ ] Включённый модуль с `app/Filament/Resources/FooResource.php` появляется в main-панели, его список открывается (Livewire-тест).
+- [ ] Страница модуля из `app/Filament/Settings/Pages` появляется только в settings-панели и закрыта без `modules.manage`.
+- [ ] `ModulesPage` перечисляет модули с версией, описанием и статусом; toggle вызывает `Module::enable()/disable()`, меняет временный файл статусов и сбрасывает кеш компонентов Filament.
+- [ ] Render hook модуля со `scopes:` вставляет контент только на указанной странице (Livewire-тест).
+- [ ] Сломанный модуль отображается бейджем, его переключатель недоступен, панель не падает.
+- [ ] При закешированных маршрутах после переключения показывается предупреждение про `php artisan optimize`.
+- [ ] `./vendor/bin/pint` и `php artisan test` зелёные.
+
+## Дорожная карта
+
+Шаги идут по зависимостям и повторяют порядок составляющих; новых сущностей не вводят.
+
+1. **Рантайм.** Зависимости и `allow-plugins`, merge-plugin, `config/modules.php`, стабы, `Modules/Example` без UI, `modules_statuses.json`, `.gitignore`, тестовая инфраструктура статусов. Проверка: `module:make`, `module:list`, enable/disable на временном файле, битый `module.json`.
+2. **Слой хуков.** `HookManager`, фасад `Hook`, `HookPoints`, Blade-директивы, `HookServiceProvider`, `hooks:list`, архитектурный тест. Зависит от шага 1 только тем, что `HookPoints` документирует точки ядра; сам движок от модулей не зависит.
+3. **Точки расширения.** Восемь вызовов в ядре, инвариант доступа в `ItemResource`, фильтр в сидере, feature-тесты и документация каталога. Зависит от шага 2.
+4. **Мост Filament и админка.** Трейт регистрации, панельные плагины из `module.json`, группа `Modules`, `ModulesPage`, `modules.manage`, UI эталонного модуля, тесты на временном файле статусов, `pint`, полный прогон. Зависит от шагов 1 и 2; с шагом 3 не пересекается и может идти параллельно.
+
+## Итого и рекомендации
+
+Берём `nwidart/laravel-modules` ^13 как рантайм модулей в `Modules/` и добавляем ровно один новый механизм — именованные фильтры с приоритетами. Actions остаются событиями Laravel, доменные факты — Eloquent-событиями, UI — Filament Render Hooks и native API; поэтому в приложении по-прежнему две системы расширения, а не три. Ядро владеет каталогом точек расширения и инвариантом доступа, Filament остаётся единственным UI-ядром с мостом для компонентов модулей, а включение и выключение доступно администратору из settings-панели. Прежний вариант с `plugins/` и Eventy этим документом заменяется; первый практический модуль — time tracking.
+
+## Тест инструкции
+
+<!-- Заполняется на треке delivery: каждый шаг проверки — заголовок ### со ссылками на тесты, страницы, эндпоинты и команды. -->
+
+## Открытые вопросы
+
+- **Права модулей.** `permissions.catalog` даёт имена, но интерфейса выдачи этих прав ролям (кроме admin) нет, как и политики отзыва при отключении модуля. Нужен ли экран матрицы ролей и как чистить осиротевшие права — не решено.
+- **Хранилище статуса.** Файл выбран за простоту (нет запроса на boot, нет миграции). Для read-only FS или нескольких узлов понадобится DB-активатор с кешем; переезд не описан.
+- **Совместимость модуля с ядром.** `module.json` не проверяется на требуемую версию приложения или каталога хуков. Вводить ли `requires.app` и блокировать включение несовместимого модуля — открыто.
+- **Ассеты модуля.** Свой Vite-билд, публикация в `public/`, тема — вне MVP; модули используют общий бандл.
+- **Filament-генераторы в модулях.** `make:filament-resource` пишет в папку панели приложения. Писать классы модуля вручную или добавить обёртку-генератор — не решено.
+- **REST.** Как ресурсы модулей попадают в API (`lomkit/laravel-rest-api` discovery) — вне MVP.
+- **Доставка модулей.** ZIP/`module:install`, обновления и подпись — вне MVP; пока модуль ставится папкой и `composer install`.
+- **Контракт хуков.** Нужна ли политика депрекаций (хук объявлен deprecated, живёт N релизов) и версия каталога в `hooks:list`.
+
+## Альтернативные варианты
+
+**A. `nwidart/laravel-modules` + собственный слой фильтров (рекомендуется).**
+
+Плюсы: генераторы, статусы, миграции, маршруты и переводы — из коробки; совместимость с Laravel 13 гарантирована мажором пакета; модуль остаётся обычным Laravel-пакетом; фильтры — единственная новая сущность, actions и UI не дублируются.
+
+Минусы: зависимость от внешнего пакета и Composer-плагина; при закешированных маршрутах смена статуса требует `optimize`; один `vendor/` на все модули.
+
+**B. Собственные `plugins/` + `tormjens/eventy` (прежняя версия RFC).**
+
+Плюсы: полный контроль над загрузчиком; Eventy даёт готовый WordPress-API с приоритетами.
+
+Минусы: заново реализуются обнаружение, статусы, генераторы, миграции и маршруты; Eventy — третья шина рядом с Laravel Events и Filament hooks, что и создаёт вопрос интеграции; больше кода в ядре, который придётся поддерживать.
+
+**C. Только Filament panel plugins, без модулей.**
+
+Плюсы: минимум кода, нативный механизм Filament.
+
+Минусы: нет enable/disable, генераторов, собственных миграций и маршрутов; код живёт в `app/` и не изолирован; не отвечает цели «ядро остаётся маленьким».
+
+**Рекомендация:** A. B отклонён как дублирующая инфраструктура, C — как недостаточный для Phase 2.
+
+## Заметки
+
+https://github.com/freescout-help-desk/freescout/wiki/Modules-Development https://nwidart.github.io/laravel-modules/
+
+напиши rfcfilament as core, Hooks / Actions-FiltersНе полагайся только на Laravel Events. Сделай слой вроде Eventy (или свой лёгкий Action/Filter менеджер). Это даёт WordPress-подобный DX.nwidart/laravel-modules (самый близкий к FreeScout)
+Модули в Modules/.
+Enable/disable из коробки.
+Есть генераторы (module:make).
+Хорошо дружит с Filament через дополнительные пакеты или ручную регистрацию.
+
+подумай про то как это можно интегрировать в существующую систему событий и хуков laravel/filament - которая у них есть уже из коробки
