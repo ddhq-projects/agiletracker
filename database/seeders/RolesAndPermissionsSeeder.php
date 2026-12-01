@@ -6,6 +6,8 @@ namespace Database\Seeders;
 
 use App\Enums\PermissionName;
 use App\Enums\RoleName;
+use App\Hooks\Hook;
+use App\Hooks\HookPoints;
 use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Collection;
@@ -28,8 +30,12 @@ class RolesAndPermissionsSeeder extends Seeder
             Role::findOrCreate($role->value, 'web');
         }
 
-        foreach (PermissionName::cases() as $permission) {
-            Permission::findOrCreate($permission->value, 'web');
+        $permissions = Hook::filterArray(HookPoints::PERMISSIONS_CATALOG, PermissionName::values());
+
+        foreach ($permissions as $permission) {
+            if (is_string($permission) && $permission !== '') {
+                Permission::findOrCreate($permission, 'web');
+            }
         }
 
         // The registrar caches the permission list; without this reset the

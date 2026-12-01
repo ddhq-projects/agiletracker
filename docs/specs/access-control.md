@@ -55,6 +55,7 @@ Matrix shipped (`✗` = denied):
 | Manage users and their roles | ✓ | ✗ | ✗ |
 | Change General settings | ✓ | ✗ | ✗ |
 | Read the activity journal | ✓ | ✗ | ✗ |
+| Enable and disable modules | ✓ | ✗ | ✗ |
 
 ### Groups
 
@@ -122,7 +123,12 @@ Every surface reads items through the same scope or the same policy:
 
 - `ItemResource::getEloquentQuery()` (used by the list, the record routes,
   global search and relation selects), `ChildrenRelationManager`, `Inbox`,
-  `Sent`, `FavoritesWidget`, `StatsOverviewWidget` and `BoardView`;
+  `Sent`, `FavoritesWidget`, `StatsOverviewWidget` and `BoardView`. This query
+  is also the one modules can narrow through the `items.table.query` filter, so
+  the filtered constraints are sealed inside a subquery
+  (`whereIn('items.id', …)`) and `scopeVisibleTo()` is applied to the fresh
+  outer query: a module cannot widen the perimeter, not even with a top-level
+  `OR`. See [modules.md](modules.md);
 - `AddItemsToBoard` links only items the user may see **and** change, so a
   board is never a side door;
 - `CommentPolicy` checks the item before the author/moderator rules;
@@ -190,8 +196,7 @@ Details:
 
 ## Deviations from RFC
 
-- **The manager of a participant needed the global permission to change an
-  item.** The RFC's own definition of "related" mentions only the reporter and
+- **The manager of a participant needed the global permission to change an item.** The RFC's own definition of "related" mentions only the reporter and
   the assignee, but its matrix says the leader of the assignee may change the
   status. `items.update.related` therefore also counts a
   `ManagedReporter`/`ManagedAssignee` basis; the field restriction still comes
@@ -206,6 +211,16 @@ Details:
 - **The settings panel's user menu item and page now use `settings.manage`**
   instead of `hasRole('admin')`; `canAccessPanel()` still keeps the whole panel
   admin-only.
+- **Enabling and disabling modules requires `modules.manage`**, which the role
+  matrix grants to nobody: only `admin` passes through `Gate::before`. The page
+  keeps asking for that permission instead of trusting the panel, the same two
+  layers as the rest of the settings panel (see
+  [modules.md](modules.md)).
+- **`ItemResource::getEloquentQuery()` now intersects a module filter instead of
+  appending it.** The perimeter is unchanged for every other surface; the
+  filterable item query seals the filter's constraints in a subquery so a
+  top-level `OR` from a module cannot outrank `scopeVisibleTo()`. A regression
+  test in `tests/Feature/Modules/HookPointsTest.php` plants exactly that `OR`.
 
 ## Known limitations / next steps
 

@@ -34,6 +34,11 @@ else.
 - `App\Filament\Settings\Resources\ActivityResource.php` serves the read-only
   audit journal at `/settings/activity-log` (see
   [access-control.md](access-control.md)).
+- `App\Filament\Settings\Pages\ModulesPage.php` serves the module switches at
+  `/settings/modules` (see [modules.md](modules.md)). It lists every discovered
+  module, enables and disables it through the package, shows a README modal and
+  reports broken modules. It is the second settings page that is not a
+  `SettingsPage`: it renders a Blade view and edits no stored settings.
 - The settings panel is reached through `settings.manage`: the user-menu action
   and `ManageSettings::canAccess()` ask for that permission, while
   `App\Models\User::canAccessPanel()` keeps the whole `settings` panel at
@@ -65,8 +70,9 @@ else.
   on `/settings/login`, which authenticates against the same guard, and
   non-admins arriving there are rejected by `canAccessPanel()`.
 - **Authorization is kept in two layers.** `canAccessPanel()` guards the whole
-  panel, `ManageSettings::canAccess()` still guards the page itself, so the page
-  stays closed even if a future panel is opened up.
+  panel, and every page still asks for its own permission
+  (`settings.manage` for General, `modules.manage` for Modules), so a page stays
+  closed even if a future panel is opened up.
 - **No new settings storage.** `GeneralSettings` and the `settings` table are
   reused as-is; this change is about placement and access, not the settings
   model.

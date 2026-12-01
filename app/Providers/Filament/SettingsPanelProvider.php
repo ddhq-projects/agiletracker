@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Providers\Filament;
 
+use App\Filament\Concerns\RegistersModuleComponents;
 use Filament\Http\Middleware\Authenticate;
 use Filament\Http\Middleware\DisableBladeIconComponents;
 use Filament\Http\Middleware\DispatchServingFilamentEvent;
@@ -22,9 +23,11 @@ use Illuminate\View\Middleware\ShareErrorsFromSession;
 
 class SettingsPanelProvider extends PanelProvider
 {
+    use RegistersModuleComponents;
+
     public function panel(Panel $panel): Panel
     {
-        return $panel
+        $panel = $panel
             ->id('settings')
             ->path('settings')
             ->login()
@@ -70,5 +73,9 @@ class SettingsPanelProvider extends PanelProvider
             ->authMiddleware([
                 Authenticate::class,
             ]);
+
+        $this->registerModuleComponents($panel, 'Settings');
+
+        return $panel;
     }
 }

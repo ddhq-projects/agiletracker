@@ -1,0 +1,78 @@
+<?php
+
+namespace $NAMESPACE$;
+
+use App\Hooks\Hook;
+use App\Hooks\HookPoints;
+use Nwidart\Modules\Support\ModuleServiceProvider;
+use Illuminate\Console\Scheduling\Schedule;
+
+class $CLASS$ extends ModuleServiceProvider
+{
+    /**
+     * The name of the module.
+     */
+    protected string $name = '$MODULE$';
+
+    /**
+     * The lowercase version of the module name.
+     */
+    protected string $nameLower = '$LOWER_NAME$';
+
+    /**
+     * Command classes to register.
+     *
+     * @var string[]
+     */
+    // protected array $commands = [];
+
+    /**
+     * Provider classes to register.
+     *
+     * @var string[]
+     */
+    protected array $providers = [$PROVIDERS$];
+
+    /**
+     * Health indicators to register with nwidart/laravel-actuator.
+     * Each one is registered as "module:$LOWER_NAME$:{key}".
+     *
+     * @var array<string, class-string|array{0: class-string, 1?: array<string, mixed>}>
+     */
+    // protected array $healthIndicators = [];
+
+    /**
+     * Register the module's hooks. Listeners live here because the registry is
+     * built during boot and rebuilt with every request.
+     */
+    public function boot(): void
+    {
+        parent::boot();
+
+        // A filter transforms a value the core asks for and returns it. This
+        // one is inert on purpose: replace the body with your own change.
+        Hook::addFilter(HookPoints::DASHBOARD_WIDGETS, static fn (array $widgets): array => $widgets, priority: 20);
+
+        // @action('cabinet.item.saved', $item) and @filter('cabinet.title', $title)
+        // are available in the module's Blade views.
+
+        // A render hook is the way to add markup to a page; the core does not
+        // wrap Filament's own 70+ hooks:
+        //
+        // FilamentView::registerRenderHook(
+        //     PanelsRenderHook::PAGE_AFTER,
+        //     static fn (): string => view('$LOWER_NAME$::banner')->render(),
+        //     scopes: [\App\Filament\Resources\ItemResource\Pages\ViewItem::class],
+        // );
+    }
+
+    /**
+     * Define module schedules.
+     *
+     * @param $schedule
+     */
+    // protected function configureSchedules(Schedule $schedule): void
+    // {
+    //     $schedule->command('inspire')->hourly();
+    // }
+}

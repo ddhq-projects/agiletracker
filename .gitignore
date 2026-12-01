@@ -28,3 +28,9 @@ Thumbs.db
 /lang/
 *.code-workspace
 .env.before_lerd
+
+# Modules
+/Modules/*/node_modules
+/Modules/*/vendor
+/Modules/*/dist
+/storage/framework/testing

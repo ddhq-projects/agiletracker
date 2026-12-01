@@ -1,9 +1,10 @@
 ---
 title: "Система модулей: laravel-modules + слой Actions/Filters"
 type: rfc
-status: draft
+status: done
 created: 2026-05-30
 updated: 2026-12-01
+completed: 2026-12-01
 ---
 
 # Система модулей: laravel-modules + слой Actions/Filters
@@ -106,19 +107,30 @@ DX: `php artisan hooks:list` печатает каталог с числом с�
 | `dashboard.widgets` | `Dashboard::getWidgets()` | `array $widgets` | добавить виджеты |
 | `permissions.catalog` | `RolesAndPermissionsSeeder::run()` | `list<string> $permissions` | модуль добавляет свои permission-имена |
 
-**Инвариант доступа.** Фильтр `items.table.query` применяется **до** `ItemAccess::scopeVisibleTo()`, а ограничение видимости — после. Даже вредоносный или ошибочный фильтр не сможет показать restricted-item: строка доступа всегда последняя.
+**Инвариант доступа.** Фильтр `items.table.query` не может показать restricted-item. Одного порядка вызовов для этого недостаточно: builder мутабелен, и `orWhere` фильтра оказывается соседом группы доступа (`1 = 1 OR id = X AND (access)`), что и было поймано тестом. Поэтому ограничения фильтра запечатываются в подзапрос, а `ItemAccess::scopeVisibleTo()` применяется к свежему внешнему запросу:
 
 ```php
 public static function getEloquentQuery(): Builder
 {
     $user = auth()->user();
-    $query = Hook::filter(HookPoints::ITEMS_TABLE_QUERY, parent::getEloquentQuery(), $user);
+    $base = parent::getEloquentQuery()->with(['to', 'cc', 'accessGroups']);
 
-    return $user instanceof User
-        ? app(ItemAccess::class)->scopeVisibleTo($query, $user)
-        : $query->whereRaw('1 = 0');
+    if (! $user instanceof User) {
+        return $base->whereRaw('1 = 0');
+    }
+
+    $filtered = Hook::filter(HookPoints::ITEMS_TABLE_QUERY, $base, $user);
+    $narrowed = $filtered instanceof Builder ? $filtered : $base;
+
+    $query = parent::getEloquentQuery()
+        ->with(['to', 'cc', 'accessGroups'])
+        ->whereIn('items.id', $narrowed->toBase()->select('items.id'));
+
+    return app(ItemAccess::class)->scopeVisibleTo($query, $user);
 }
 ```
+
+Единственный верхнеуровневый `WHERE` внешнего запроса — ограничение видимости; фильтр может сужать выборку, но не расширять её.
 
 **Новых action-точек MVP не добавляет.** Факты уже приходят Eloquent-событиями (`Item::created`, `Item::updated`, `Item::deleted`), статусы модулей — событиями `modules.{lowername}.enabled` / `modules.{lowername}.disabled` от пакета. `Hook::action()` доступен модулям для их собственных точек (`time-tracking.entry.saved`) и для Blade-слотов, у которых нет render hook.
 
@@ -176,41 +188,41 @@ Main-панель сканирует `Filament/{Resources,Pages,Widgets}`, setti
 
 ### 1. Рантайм модулей
 
-- [ ] `composer require nwidart/laravel-modules:^13` проходит; `wikimedia/composer-merge-plugin` в `allow-plugins`; `composer validate` зелёный.
-- [ ] `extra.merge-plugin.include` содержит `Modules/*/composer.json`; класс из `Modules/Example` автозагружается без правки корневого `composer.json`.
-- [ ] `config/modules.php` содержит `skip_broken_modules => true` и путь статусов из `MODULES_STATUSES_FILE` с дефолтом `base_path('modules_statuses.json')`.
-- [ ] `modules_statuses.json` закоммичен; `Modules/Example` в нём отсутствует (disabled по умолчанию), `module:list` показывает его как Disabled.
-- [ ] `php artisan module:make Demo` создаёт модуль, чей провайдер наследует `ModuleServiceProvider`, а стаб содержит пример фильтра и render hook.
-- [ ] `module:enable Example` + новый boot регистрирует провайдер (страница/маршрут модуля доступны), `module:disable Example` + новый boot — 404 и отсутствие страницы (проверяется `refreshApplication()` в тесте на временном файле статусов).
-- [ ] Модуль с битым `module.json` пропускается с записью в лог, приложение отвечает 200, `module:list` помечает его как Broken.
-- [ ] Миграция модуля применяется `module:migrate Demo` и откатывается `module:migrate-rollback Demo`.
+- [x] `composer require nwidart/laravel-modules:^13` проходит; `wikimedia/composer-merge-plugin` в `allow-plugins`; `composer validate` зелёный.
+- [x] `extra.merge-plugin.include` содержит `Modules/*/composer.json`; класс из `Modules/Example` автозагружается без правки корневого `composer.json`.
+- [x] `config/modules.php` содержит `skip_broken_modules => true` и путь статусов из `MODULES_STATUSES_FILE` с дефолтом `base_path('modules_statuses.json')`.
+- [x] `modules_statuses.json` закоммичен; `Modules/Example` в нём отсутствует (disabled по умолчанию), `module:list` показывает его как Disabled.
+- [x] `php artisan module:make Demo` создаёт модуль, чей провайдер наследует `ModuleServiceProvider`, а стаб содержит пример фильтра и render hook.
+- [x] `module:enable Example` + новый boot регистрирует провайдер (страница/маршрут модуля доступны), `module:disable Example` + новый boot — 404 и отсутствие страницы (проверяется `refreshApplication()` в тесте на временном файле статусов).
+- [x] Модуль с битым `module.json` пропускается с записью в лог, приложение отвечает 200, `module:list` помечает его как Broken.
+- [x] Миграция модуля применяется `module:migrate Demo` и откатывается `module:migrate-rollback Demo`.
 
 ### 2. Слой Actions и Filters
 
-- [ ] Фильтры выполняются по возрастанию приоритета; при равном приоритете — в порядке регистрации (unit-тест).
-- [ ] `acceptedArgs` передаёт ровно объявленное число аргументов; `null`-возврат не затирает значение.
-- [ ] `Hook::action()` наблюдается через `Event::fake()` и через `Event::listen()`; `Hook::addAction()` регистрирует слушателя.
-- [ ] Директивы `@action` и `@filter` компилируются и рендерят ожидаемое (Blade-тест).
-- [ ] `hooks:list` печатает все константы `HookPoints` с числом слушателей; архитектурный тест подтверждает, что каждая константа вызывается в `app/`.
-- [ ] Исключение слушателя в `testing` пробрасывается, в production-конфигурации логируется и цепочка продолжается.
-- [ ] Фильтр без слушателей возвращает вход без изменений (unit-тест).
+- [x] Фильтры выполняются по возрастанию приоритета; при равном приоритете — в порядке регистрации (unit-тест).
+- [x] `acceptedArgs` передаёт ровно объявленное число аргументов; `null`-возврат не затирает значение.
+- [x] `Hook::action()` наблюдается через `Event::fake()` и через `Event::listen()`; `Hook::addAction()` регистрирует слушателя.
+- [x] Директивы `@action` и `@filter` компилируются и рендерят ожидаемое (Blade-тест).
+- [x] `hooks:list` печатает все константы `HookPoints` с числом слушателей; архитектурный тест подтверждает, что каждая константа вызывается в `app/` и `database/` (каталог permission-ов живёт в сидере).
+- [x] Исключение слушателя в `testing` пробрасывается, в production-конфигурации логируется и цепочка продолжается.
+- [x] Фильтр без слушателей возвращает вход без изменений (unit-тест).
 
 ### 3. Точки расширения ядра
 
-- [ ] Каждый из восьми фильтров имеет feature-тест: колонка из `items.table.columns` видна в `ListItems`, поле из `items.form.schema` — в `CreateItem`, секция из `items.infolist.schema` — в `ViewItem`, виджет из `dashboard.widgets` — на дашборде, permission из `permissions.catalog` создаётся сидером.
-- [ ] Фильтр `items.table.query`, пытающийся снять ограничение, не показывает restricted-item другому пользователю (тест на инвариант доступа).
-- [ ] Расширенный через `items.global_search.attributes` атрибут находится глобальным поиском.
-- [ ] Каталог хуков задокументирован: имя, тип, аргументы, контракт, место вызова (в `docs/specs/`).
+- [x] Каждый из восьми фильтров имеет feature-тест: колонка из `items.table.columns` видна в `ListItems`, поле из `items.form.schema` — в `CreateItem`, секция из `items.infolist.schema` — в `ViewItem`, виджет из `dashboard.widgets` — на дашборде, permission из `permissions.catalog` создаётся сидером.
+- [x] Фильтр `items.table.query`, пытающийся снять ограничение, не показывает restricted-item другому пользователю (тест на инвариант доступа).
+- [x] Расширенный через `items.global_search.attributes` атрибут находится глобальным поиском.
+- [x] Каталог хуков задокументирован: имя, тип, аргументы, контракт, место вызова (в `docs/specs/`).
 
 ### 4. Мост Filament и управление модулями
 
-- [ ] Включённый модуль с `app/Filament/Resources/FooResource.php` появляется в main-панели, его список открывается (Livewire-тест).
-- [ ] Страница модуля из `app/Filament/Settings/Pages` появляется только в settings-панели и закрыта без `modules.manage`.
-- [ ] `ModulesPage` перечисляет модули с версией, описанием и статусом; toggle вызывает `Module::enable()/disable()`, меняет временный файл статусов и сбрасывает кеш компонентов Filament.
-- [ ] Render hook модуля со `scopes:` вставляет контент только на указанной странице (Livewire-тест).
-- [ ] Сломанный модуль отображается бейджем, его переключатель недоступен, панель не падает.
-- [ ] При закешированных маршрутах после переключения показывается предупреждение про `php artisan optimize`.
-- [ ] `./vendor/bin/pint` и `php artisan test` зелёные.
+- [x] Включённый модуль с `app/Filament/Resources/FooResource.php` появляется в main-панели, его список открывается (Livewire-тест).
+- [x] Страница модуля из `app/Filament/Settings/Pages` появляется только в settings-панели и закрыта без `modules.manage`.
+- [x] `ModulesPage` перечисляет модули с версией, описанием и статусом; toggle вызывает `Module::enable()/disable()`, меняет временный файл статусов и сбрасывает кеш компонентов Filament.
+- [x] Render hook модуля со `scopes:` вставляет контент только на указанной странице (Livewire-тест).
+- [x] Сломанный модуль отображается бейджем, его переключатель недоступен, панель не падает.
+- [x] При закешированных маршрутах после переключения показывается предупреждение про `php artisan optimize`.
+- [x] `./vendor/bin/pint` и `php artisan test` зелёные.
 
 ## Дорожная карта
 
@@ -227,7 +239,47 @@ Main-панель сканирует `Filament/{Resources,Pages,Widgets}`, setti
 
 ## Тест инструкции
 
-<!-- Заполняется на треке delivery: каждый шаг проверки — заголовок ### со ссылками на тесты, страницы, эндпоинты и команды. -->
+### 1. Автотесты
+
+Полный прогон (host-PHP требует лимит памяти выше 128M из-за экспорта OpenAPI в `ApiDocumentationTest`):
+
+```bash
+/opt/homebrew/bin/php -d memory_limit=1G vendor/bin/pest
+/opt/homebrew/bin/php vendor/bin/pint
+```
+
+- [tests/Feature/Modules/ModuleRuntimeTest.php](../../tests/Feature/Modules/ModuleRuntimeTest.php) — статус по умолчанию, enable/disable страницы модуля, битый `module.json`, `module:migrate` / `module:migrate-rollback`.
+- [tests/Unit/Hooks/HookManagerTest.php](../../tests/Unit/Hooks/HookManagerTest.php) — приоритеты, `acceptedArgs`, `null`-возврат, пустой хук, исключения в `testing` и в `production`, actions через `Event`, директивы `@action` / `@filter`.
+- [tests/Unit/Hooks/HookPointsTest.php](../../tests/Unit/Hooks/HookPointsTest.php) — каждая константа `HookPoints` вызывается из `app/` или `database/`; формат имён.
+- [tests/Feature/Modules/HookPointsTest.php](../../tests/Feature/Modules/HookPointsTest.php) — восемь точек расширения и инвариант доступа (`items.table.query` не показывает restricted-item).
+- [tests/Feature/Modules/ModuleBridgeTest.php](../../tests/Feature/Modules/ModuleBridgeTest.php) — ресурс и settings-страница модуля, панельный плагин из `module.json`, render hook со `scopes`, `ModulesPage`, переключение статуса, предупреждение о кэше маршрутов, битый модуль.
+- [tests/TestCase.php](../../tests/TestCase.php) — фикстура `MODULES_STATUSES_FILE` и `useModuleStatuses()` для перезагрузки приложения с другим набором модулей.
+
+### 2. Рантайм модулей в CLI
+
+- `php artisan module:list` — `Example` в статусе `[Disabled]`, файл `modules_statuses.json` пуст.
+- `php artisan module:make Demo` — создаёт модуль; провайдер наследует `ModuleServiceProvider` и содержит живой пример фильтра ([stubs/modules/scaffold/provider.stub](../../stubs/modules/scaffold/provider.stub)).
+- `php artisan module:enable Example` + новый запрос — появляются маршруты `examples` и `example-notes`; `php artisan module:disable Example` — они пропадают (`php artisan route:list --path=examples`).
+- `php artisan hooks:list` — каталог `HookPoints` с числом слушателей и приоритетами; после включения `Example` у `items.table.columns` появляется один слушатель.
+
+### 3. UI и администрирование
+
+- [/settings/modules](http://agiletracker.localhost/settings/modules) — таблица модулей с версией, описанием, статусом, приоритетом и путём; кнопка `Enable`/`Disable` с подтверждением, кнопка `README` открывает модальное окно, битые модули показаны с причиной и без переключателя.
+- [/settings/modules](http://agiletracker.localhost/settings/modules) под `manager` — 403; страница доступна только с `modules.manage` (в матрицу ролей не входит, только `admin`).
+- Включить `Example` и открыть [/i](http://agiletracker.localhost/i) — под таблицей виден баннер модуля (render hook со `scopes: [ListItems::class]`), в списке колонок доступна «Added by Example»; на дашборде баннера нет.
+- [/example-notes](http://agiletracker.localhost/example-notes) — ресурс модуля в main-панели; [/settings/example-module](http://agiletracker.localhost/settings/example-module) — страница модуля только в settings-панели.
+- [/examples](http://agiletracker.localhost/examples) — собственная страница модуля; при выключенном модуле отвечает 404.
+
+### 4. Инвариант доступа
+
+- Фильтр `items.table.query`, оставляющий `OR` верхнего уровня, не показывает restricted-item другому пользователю: см. тест «never lets a query filter reveal a restricted item» в [tests/Feature/Modules/HookPointsTest.php](../../tests/Feature/Modules/HookPointsTest.php).
+- Описание периметра и формы запроса — [docs/specs/access-control.md](../specs/access-control.md).
+
+### 5. Документация
+
+- [docs/specs/modules.md](../specs/modules.md) — фактическое состояние: рантайм, движок хуков, каталог точек, мост Filament, админка, отклонения от RFC и ограничения.
+- [docs/specs/settings-panel.md](../specs/settings-panel.md) — страница `Modules` и второй слой авторизации.
+- [docs/specs/access-control.md](../specs/access-control.md) — `modules.manage` в матрице ролей и подзапрос в `ItemResource::getEloquentQuery()`.
 
 ## Открытые вопросы
 

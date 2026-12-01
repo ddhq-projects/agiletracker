@@ -8,6 +8,8 @@ use App\Filament\Resources\ItemResource;
 use App\Filament\Widgets\FavoritesWidget;
 use App\Filament\Widgets\InboxWidget;
 use App\Filament\Widgets\SentWidget;
+use App\Hooks\Hook;
+use App\Hooks\HookPoints;
 use BackedEnum;
 use Filament\Actions\Action;
 use Filament\Pages\Dashboard as BaseDashboard;
@@ -22,11 +24,11 @@ class Dashboard extends BaseDashboard
 
     public function getWidgets(): array
     {
-        return [
+        return Hook::filterArray(HookPoints::DASHBOARD_WIDGETS, [
             FavoritesWidget::class,
             InboxWidget::class,
             SentWidget::class,
-        ];
+        ]);
     }
 
     protected function getHeaderActions(): array

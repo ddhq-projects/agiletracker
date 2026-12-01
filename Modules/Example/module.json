@@ -1,0 +1,17 @@
+{
+    "name": "Example",
+    "alias": "example",
+    "description": "Reference module: one page, one filter and one render hook.",
+    "version": "1.0.0",
+    "keywords": ["example", "reference"],
+    "priority": 0,
+    "providers": [
+        "Modules\\Example\\Providers\\ExampleServiceProvider"
+    ],
+    "filament": {
+        "plugins": [
+            "Modules\\Example\\Filament\\ExamplePlugin"
+        ]
+    },
+    "files": []
+}

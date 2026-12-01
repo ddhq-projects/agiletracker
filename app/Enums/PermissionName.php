@@ -34,6 +34,7 @@ enum PermissionName: string
     case GroupsManage = 'groups.manage';
     case SettingsManage = 'settings.manage';
     case ActivityView = 'activity.view';
+    case ModulesManage = 'modules.manage';
 
     /**
      * @return list<string>

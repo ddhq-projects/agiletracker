@@ -9,6 +9,8 @@ use App\Enums\ItemVisibility;
 use App\Enums\PermissionName;
 use App\Filament\Resources\ItemResource\Pages;
 use App\Filament\Resources\ItemResource\RelationManagers;
+use App\Hooks\Hook;
+use App\Hooks\HookPoints;
 use App\Models\Board;
 use App\Models\Group as GroupModel;
 use App\Models\Item;
@@ -63,16 +65,31 @@ class ItemResource extends Resource
      * Everything below reads items through this query: the list, the record
      * routes, global search and relation selects. An item the user cannot see
      * simply does not exist for the UI and answers 404 on a direct URL.
+     *
+     * Modules may narrow the query first, but their constraints are sealed
+     * inside a subquery before the access restriction is applied: a filter that
+     * leaves a top-level OR behind would otherwise widen the group it is ANDed
+     * with and reveal a restricted item.
      */
     public static function getEloquentQuery(): Builder
     {
-        $query = parent::getEloquentQuery()->with(['to', 'cc', 'accessGroups']);
-
         $user = auth()->user();
+        $base = parent::getEloquentQuery()->with(['to', 'cc', 'accessGroups']);
 
         if (! $user instanceof User) {
-            return $query->whereRaw('1 = 0');
+            return $base->whereRaw('1 = 0');
         }
+
+        $filtered = Hook::filter(HookPoints::ITEMS_TABLE_QUERY, $base, $user);
+
+        $narrowed = $filtered instanceof Builder ? $filtered : $base;
+
+        // A filter mutates the query it is given, so the query the UI reads
+        // from is a fresh builder that only takes the filtered ids as a
+        // subquery. Its own top-level WHERE stays the access restriction alone.
+        $query = parent::getEloquentQuery()
+            ->with(['to', 'cc', 'accessGroups'])
+            ->whereIn('items.id', $narrowed->toBase()->select('items.id'));
 
         return app(ItemAccess::class)->scopeVisibleTo($query, $user);
     }
@@ -89,7 +106,7 @@ class ItemResource extends Resource
 
     public static function getGloballySearchableAttributes(): array
     {
-        return ['title', 'description'];
+        return Hook::filterArray(HookPoints::ITEMS_GLOBAL_SEARCH_ATTRIBUTES, ['title', 'description']);
     }
 
     // ─── Form ─────────────────────────────────────────────────────────────────
@@ -115,120 +132,122 @@ class ItemResource extends Resource
 
     public static function form(Schema $schema): Schema
     {
-        return $schema->schema([
-            Grid::make(['default' => 1, 'lg' => 3])
-                ->columnSpanFull()
-                ->schema([
-                    Group::make([
-                        Section::make('General')
-                            ->schema([
-                                Forms\Components\TextInput::make('title')
-                                    ->required()
-                                    ->maxLength(255)
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+        return $schema->schema(
+            Hook::filterArray(HookPoints::ITEMS_FORM_SCHEMA, [
+                Grid::make(['default' => 1, 'lg' => 3])
+                    ->columnSpanFull()
+                    ->schema([
+                        Group::make([
+                            Section::make('General')
+                                ->schema([
+                                    Forms\Components\TextInput::make('title')
+                                        ->required()
+                                        ->maxLength(255)
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
 
-                                static::descriptionEditor()
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
-                            ]),
+                                    static::descriptionEditor()
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                ]),
 
-                        Section::make('Dates')
-                            ->columns(3)
-                            ->schema([
-                                Forms\Components\DatePicker::make('due_date')->nullable(),
-                                Forms\Components\DatePicker::make('start_date')->nullable(),
-                                Forms\Components\DatePicker::make('end_date')->nullable(),
+                            Section::make('Dates')
+                                ->columns(3)
+                                ->schema([
+                                    Forms\Components\DatePicker::make('due_date')->nullable(),
+                                    Forms\Components\DatePicker::make('start_date')->nullable(),
+                                    Forms\Components\DatePicker::make('end_date')->nullable(),
 
-                                Forms\Components\DatePicker::make('etd_date')
-                                    ->label('ETD')
-                                    ->nullable(),
-                                Forms\Components\DatePicker::make('eta_date')
-                                    ->label('ETA')
-                                    ->nullable(),
-                            ])
-                            ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                    Forms\Components\DatePicker::make('etd_date')
+                                        ->label('ETD')
+                                        ->nullable(),
+                                    Forms\Components\DatePicker::make('eta_date')
+                                        ->label('ETA')
+                                        ->nullable(),
+                                ])
+                                ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
 
-                        Section::make('Meta')
-                            ->collapsible()
-                            ->collapsed()
-                            ->schema([
-                                Forms\Components\KeyValue::make('meta')
-                                    ->label('Meta'),
-                            ])
-                            ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
-                    ])
-                        ->columnSpan(['default' => 1, 'lg' => 2])
-                        ->extraAttributes(['class' => 'min-w-0']),
+                            Section::make('Meta')
+                                ->collapsible()
+                                ->collapsed()
+                                ->schema([
+                                    Forms\Components\KeyValue::make('meta')
+                                        ->label('Meta'),
+                                ])
+                                ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                        ])
+                            ->columnSpan(['default' => 1, 'lg' => 2])
+                            ->extraAttributes(['class' => 'min-w-0']),
 
-                    Group::make([
-                        static::formActions(),
+                        Group::make([
+                            static::formActions(),
 
-                        Section::make('Workflow')
-                            ->schema([
-                                Forms\Components\Select::make('status')
-                                    ->options(ItemStatus::class)
-                                    ->default(ItemStatus::Todo)
-                                    ->required(),
+                            Section::make('Workflow')
+                                ->schema([
+                                    Forms\Components\Select::make('status')
+                                        ->options(ItemStatus::class)
+                                        ->default(ItemStatus::Todo)
+                                        ->required(),
 
-                                Forms\Components\Select::make('labels')
-                                    ->label('Labels')
-                                    ->relationship('labels', 'name')
-                                    ->multiple()
-                                    ->preload()
-                                    ->createOptionForm([
-                                        Forms\Components\TextInput::make('name')->required(),
-                                        Forms\Components\ColorPicker::make('color')->default('#6b7280'),
-                                    ])
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                    Forms\Components\Select::make('labels')
+                                        ->label('Labels')
+                                        ->relationship('labels', 'name')
+                                        ->multiple()
+                                        ->preload()
+                                        ->createOptionForm([
+                                            Forms\Components\TextInput::make('name')->required(),
+                                            Forms\Components\ColorPicker::make('color')->default('#6b7280'),
+                                        ])
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
 
-                                Forms\Components\Select::make('parent_id')
-                                    ->label('Parent')
-                                    ->searchable()
-                                    ->getSearchResultsUsing(fn (string $search, ?Item $record): array => static::parentOptions($search, $record))
-                                    ->getOptionLabelUsing(fn (mixed $value): ?string => static::parentLabel($value))
-                                    ->nullable()
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
-                            ]),
+                                    Forms\Components\Select::make('parent_id')
+                                        ->label('Parent')
+                                        ->searchable()
+                                        ->getSearchResultsUsing(fn (string $search, ?Item $record): array => static::parentOptions($search, $record))
+                                        ->getOptionLabelUsing(fn (mixed $value): ?string => static::parentLabel($value))
+                                        ->nullable()
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                ]),
 
-                        Section::make('Participants')
-                            ->schema([
-                                Forms\Components\Select::make('assignee_id')
-                                    ->label('Responsible')
-                                    ->relationship('assignee', 'name')
-                                    ->searchable()
-                                    ->preload()
-                                    ->nullable(),
+                            Section::make('Participants')
+                                ->schema([
+                                    Forms\Components\Select::make('assignee_id')
+                                        ->label('Responsible')
+                                        ->relationship('assignee', 'name')
+                                        ->searchable()
+                                        ->preload()
+                                        ->nullable(),
 
-                                Forms\Components\Select::make('reporter_id')
-                                    ->label('From')
-                                    ->relationship('reporter', 'name')
-                                    ->searchable()
-                                    ->preload()
-                                    ->default(fn () => auth()->id())
-                                    ->disabled()
-                                    ->dehydrated(),
+                                    Forms\Components\Select::make('reporter_id')
+                                        ->label('From')
+                                        ->relationship('reporter', 'name')
+                                        ->searchable()
+                                        ->preload()
+                                        ->default(fn () => auth()->id())
+                                        ->disabled()
+                                        ->dehydrated(),
 
-                                Forms\Components\Select::make('to')
-                                    ->label('To')
-                                    ->relationship('to', 'name')
-                                    ->multiple()
-                                    ->searchable()
-                                    ->preload()
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                    Forms\Components\Select::make('to')
+                                        ->label('To')
+                                        ->relationship('to', 'name')
+                                        ->multiple()
+                                        ->searchable()
+                                        ->preload()
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
 
-                                Forms\Components\Select::make('cc')
-                                    ->label('CC')
-                                    ->relationship('cc', 'name')
-                                    ->multiple()
-                                    ->searchable()
-                                    ->preload()
-                                    ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
-                            ]),
+                                    Forms\Components\Select::make('cc')
+                                        ->label('CC')
+                                        ->relationship('cc', 'name')
+                                        ->multiple()
+                                        ->searchable()
+                                        ->preload()
+                                        ->disabled(fn (?Item $record): bool => static::isLimitedUpdater($record)),
+                                ]),
 
-                        static::accessSection(),
-                    ])
-                        ->columnSpan(['default' => 1, 'lg' => 1]),
-                ]),
-        ]);
+                            static::accessSection(),
+                        ])
+                            ->columnSpan(['default' => 1, 'lg' => 1]),
+                    ]),
+            ]),
+        );
     }
 
     /**
@@ -363,7 +382,7 @@ class ItemResource extends Resource
     {
         return $schema
             ->columns(1)
-            ->components([
+            ->components(Hook::filterArray(HookPoints::ITEMS_INFOLIST_SCHEMA, [
                 Section::make('Assignees')
                     ->schema([
                         Infolists\Components\TextEntry::make('assignee.name')
@@ -481,7 +500,7 @@ class ItemResource extends Resource
                             ->hiddenLabel(),
                     ])
                     ->visible(fn (?Item $record): bool => filled($record?->meta)),
-            ]);
+            ]));
     }
 
     // ─── Table ────────────────────────────────────────────────────────────────
@@ -544,7 +563,7 @@ class ItemResource extends Resource
     public static function table(Table $table): Table
     {
         return $table
-            ->columns([
+            ->columns(Hook::filterArray(HookPoints::ITEMS_TABLE_COLUMNS, [
                 Tables\Columns\TextColumn::make('title')
                     ->searchable()
                     ->sortable()
@@ -604,8 +623,8 @@ class ItemResource extends Resource
                 Tables\Columns\TextColumn::make('parent.title')
                     ->label('Parent')
                     ->limit(30),
-            ])
-            ->filters([
+            ]))
+            ->filters(Hook::filterArray(HookPoints::ITEMS_TABLE_FILTERS, [
                 Tables\Filters\SelectFilter::make('status')
                     ->options(ItemStatus::class),
 
@@ -616,7 +635,7 @@ class ItemResource extends Resource
                 Tables\Filters\SelectFilter::make('reporter')
                     ->relationship('reporter', 'name')
                     ->label('From'),
-            ])
+            ]))
             ->actions([
                 EditAction::make(),
 

@@ -3,6 +3,7 @@
 namespace App\Providers\Filament;
 
 use App\Enums\PermissionName;
+use App\Filament\Concerns\RegistersModuleComponents;
 use App\Filament\Pages\Dashboard;
 use Filament\Actions\Action;
 use Filament\Http\Middleware\Authenticate;
@@ -24,9 +25,11 @@ use Relaticle\Comments\CommentsPlugin;
 
 class MainPanelProvider extends PanelProvider
 {
+    use RegistersModuleComponents;
+
     public function panel(Panel $panel): Panel
     {
-        return $panel
+        $panel = $panel
             ->default()
             ->id('main')
             ->path('')
@@ -60,6 +63,9 @@ class MainPanelProvider extends PanelProvider
                     ->icon('heroicon-o-star'),
                 NavigationGroup::make('My'),
                 NavigationGroup::make('Collections'),
+                // Core groups keep their order; modules always come last.
+                // No group icon: Filament forbids one when the items have icons.
+                NavigationGroup::make('Modules'),
             ])
             ->userMenuItems([
                 Action::make('settings')
@@ -81,5 +87,10 @@ class MainPanelProvider extends PanelProvider
             ->authMiddleware([
                 Authenticate::class,
             ]);
+
+        // Module components join the panel after the core ones are discovered.
+        $this->registerModuleComponents($panel);
+
+        return $panel;
     }
 }
