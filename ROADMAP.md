@@ -2,7 +2,8 @@
 
 ## MVP
 
-- [ ] new repo [https://github.com/ddhq-projects/agiletracker/pull/1](https://github.com/ddhq-projects/agiletracker/pull/1)
+- [ ] тест модулей
+- [x] new repo [https://github.com/ddhq-projects/agiletracker/pull/1](https://github.com/ddhq-projects/agiletracker/pull/1)
 - [ ] integrate favorites to schemas 
   - [ ] here [http://agiletracker.localhost/i/8](http://agiletracker.localhost/i/8) - set as fav or remove
   - [ ] here [http://agiletracker.localhost/i](http://agiletracker.localhost/i) 
